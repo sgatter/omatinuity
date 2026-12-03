@@ -947,7 +947,8 @@ Panel {
   }
 
   // The look of the shell's own text field, on TextEntry; TextEntry.qml says
-  // why these boxes are built differently. Paste goes through the service.
+  // why these boxes are built differently. Paste and copy go through the
+  // service.
   component Entry: TextEntry {
     id: entry
     property color foreground: root.foreground
@@ -971,6 +972,7 @@ Panel {
       radius: Style.cornerRadius
     }
     onPasteRequested: function(primary) { tether.paste(entry, primary) }
+    onCopyRequested: function(text) { root.copyText(text) }
   }
 
   component Section: Column {
@@ -1099,41 +1101,22 @@ Panel {
           font: bodyText.font
         }
 
-        // Read-only but selectable: drag to select, Ctrl+C copies the
-        // selection, right-click copies the whole message.
-        TextEdit {
+        // Selectable: drag to select, the copy keys copy the selection, a
+        // right click copies the whole message. MessageText keeps Qt from
+        // publishing any of it itself.
+        MessageText {
           id: bodyText
           anchors.fill: parent
           anchors.margins: Style.space(6)
           anchors.leftMargin: Style.space(10)
           anchors.rightMargin: Style.space(10)
-          textFormat: TextEdit.PlainText
           text: String(bubble.message.body || "")
           color: root.foreground
           selectionColor: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.45)
           selectedTextColor: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
-          wrapMode: TextEdit.Wrap
-          readOnly: true
-          selectByMouse: true
-          persistentSelection: false
-          Keys.onPressed: function(event) {
-            if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_C) {
-              root.copyText(selectedText !== "" ? selectedText : text)
-              event.accepted = true
-            } else if ((event.modifiers & Qt.ControlModifier) && event.key === Qt.Key_A) {
-              selectAll()
-              event.accepted = true
-            }
-          }
-
-          MouseArea {
-            anchors.fill: parent
-            acceptedButtons: Qt.RightButton
-            cursorShape: Qt.IBeamCursor
-            onClicked: root.copyText(bodyText.text)
-          }
+          onCopyRequested: function(text) { root.copyText(text) }
         }
       }
     }

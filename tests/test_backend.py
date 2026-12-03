@@ -391,21 +391,18 @@ class BoundedReads(unittest.TestCase):
 
 
 class TextBoxes(unittest.TestCase):
-    """No text box may let Qt read the clipboard on the shell's GUI thread:
-    no TextInput-based element at all, and the one writable TextEdit is
-    TextEntry's, which takes paste away from Qt (tests/tst_textentry.qml)."""
+    """Qt must neither read nor publish the clipboard or the primary selection
+    for the plugin's text, on the shell's GUI thread: no TextInput-based
+    element at all, and every TextEdit behind a TextShield, with the pointer
+    and the clipboard keys taken away from it. What that looks like in use is
+    tests/tst_textentry.qml; this is what keeps a new element from slipping
+    past it."""
 
     def code(self, qml):
         return "\n".join(line.split("//")[0] for line in qml.read_text().splitlines())
 
-    def test_no_textinput_based_element(self):
-        for qml in ROOT.glob("*.qml"):
-            for name in ("TextField", "TextInput", "TextArea", "SpinBox", "ComboBox", "SearchField"):
-                self.assertNotRegex(self.code(qml), r"\b%s\b" % name, "%s uses %s" % (qml.name, name))
-
-    def test_the_only_writable_textedit_is_textentry(self):
-        writable = []
-        for qml in ROOT.glob("*.qml"):
+    def textedits(self):
+        for qml in sorted(ROOT.glob("*.qml")):
             lines = self.code(qml).splitlines()
             for i, line in enumerate(lines):
                 if not re.match(r"\s*TextEdit \{$", line):
@@ -416,19 +413,60 @@ class TextBoxes(unittest.TestCase):
                     depth += inner.count("{") - inner.count("}")
                     if depth <= 0:
                         break
-                if not re.search(r"^\s*readOnly: true$", "\n".join(block), re.M):
-                    writable.append(qml.name)
+                yield qml.name, "\n".join(block)
+
+    def test_no_textinput_based_element(self):
+        for qml in ROOT.glob("*.qml"):
+            for name in ("TextField", "TextInput", "TextArea", "SpinBox", "ComboBox", "SearchField"):
+                self.assertNotRegex(self.code(qml), r"\b%s\b" % name, "%s uses %s" % (qml.name, name))
+
+    def test_textedits_live_only_in_the_two_shielded_components(self):
+        self.assertEqual([name for name, _ in self.textedits()], ["MessageText.qml", "TextEntry.qml"])
+
+    def test_the_only_writable_textedit_is_textentry(self):
+        writable = [name for name, block in self.textedits() if not re.search(r"^\s*readOnly: true$", block, re.M)]
         self.assertEqual(writable, ["TextEntry.qml"])
 
-    def test_nothing_calls_qt_paste(self):
+    def test_no_textedit_takes_the_pointer_itself(self):
+        for name, block in self.textedits():
+            self.assertRegex(block, r"(?m)^\s*selectByMouse: false$", name)
+            self.assertRegex(block, r"(?m)^\s*activeFocusOnPress: false$", name)
+            self.assertNotIn("MouseArea", block, name)
+            self.assertNotIn("Handler {", block, name)
+            code = self.code(ROOT / name)
+            self.assertEqual(code.count("TextShield {"), 1, name)
+            self.assertIn("anchors.fill: parent\n    editor: edit", code, name)
+
+    def test_the_shield_takes_every_button_and_hands_nothing_on(self):
+        code = self.code(ROOT / "TextShield.qml")
+        self.assertIn("acceptedButtons: Qt.AllButtons", code)
+        for needle in ("propagateComposedEvents", "mouse.accepted = false", "enabled:", "visible:"):
+            self.assertNotIn(needle, code)
+
+    def test_every_textedit_takes_the_clipboard_keys_first(self):
+        for name, block in self.textedits():
+            self.assertIn("Keys.onPressed", block, name)
+            self.assertNotIn("Keys.priority", block, name)
+        entry = self.code(ROOT / "TextEntry.qml")
+        for key in ("StandardKey.Paste", "StandardKey.Copy", "StandardKey.Cut", "StandardKey.SelectAll",
+                    "StandardKey.Undo", "StandardKey.Redo", "StandardKey.SelectNextChar",
+                    "StandardKey.SelectEndOfDocument", "Qt.Key_Direction_L"):
+            self.assertIn(key, entry, key)
+        message = self.code(ROOT / "MessageText.qml")
+        for key in ("StandardKey.Copy", "StandardKey.SelectAll"):
+            self.assertIn(key, message, key)
+
+    def test_nothing_calls_qts_own_clipboard_functions(self):
         for qml in ROOT.glob("*.qml"):
             code = self.code(qml)
-            self.assertNotRegex(code, r"\.paste\(\)", qml.name)
+            for call in (r"\.paste\(\)", r"\.copy\(\)", r"\.cut\(\)", r"\.selectAll\(\)"):
+                self.assertNotRegex(code, call, qml.name)
             self.assertNotIn("canPaste", code, qml.name)
 
-    def test_textentry_needs_nothing_but_qtquick(self):
-        imports = [l for l in (ROOT / "TextEntry.qml").read_text().splitlines() if l.startswith("import ")]
-        self.assertEqual(imports, ["import QtQuick"])
+    def test_the_text_components_need_nothing_but_qtquick(self):
+        for name in ("TextEntry.qml", "TextShield.qml", "MessageText.qml"):
+            imports = [l for l in (ROOT / name).read_text().splitlines() if l.startswith("import ")]
+            self.assertEqual(imports, ["import QtQuick"], name)
 
 
 class InvisibleText(unittest.TestCase):

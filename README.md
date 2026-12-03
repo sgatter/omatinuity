@@ -28,6 +28,8 @@ io.github.sgatter.omatinuity/
 ├── Panel.qml            details panel (KeyboardPanel, keyboard navigation)
 ├── Service.qml          state, polling and actions (shared by icon and panel)
 ├── TextEntry.qml        the reply and dialer text box (see Security)
+├── MessageText.qml      a message's text, selectable (see Security)
+├── TextShield.qml       the only pointer input of those two (see Security)
 ├── backend.py           talks to tetherd over $XDG_RUNTIME_DIR/tether/tetherd.sock
 ├── bin/tether-gtk       notification-click redirect (see below)
 ├── setup-bluetooth.sh   one-time Bluetooth setup for messages and calls
@@ -206,14 +208,27 @@ covered by `tests/`:
   fingerprints are validated before they reach the daemon, and what is shown for an address is
   a cleaned label, not the raw key. Only plain numbers are dialed: no service codes (`*`, `#`)
   and no pauses followed by tones.
-- **Qt never reads the clipboard for the text boxes.** A writable `TextField` fetches the
-  clipboard's whole text on the shell's GUI thread every time the clipboard changes (Qt before
-  the fix for QTBUG-149610), with no limit on size or time, so a hostile clipboard owner could
-  stall the whole shell. The reply and dialer boxes are therefore `TextEntry.qml`, built on
-  `TextEdit`, which only looks at the offered formats. Paste (Ctrl+V, Shift+Insert, middle
-  click) is taken away from Qt as well: the helper fetches the text outside the shell, at most
-  20 kB and for at most two seconds. The same two limits apply to everything else the helper
-  reads from the clipboard ("send clipboard", "send copied files").
+- **Qt neither reads nor publishes the clipboard for the plugin's text.** Left to itself, Qt does
+  both on the shell's GUI thread, and whoever owns or reads the clipboard can then keep the
+  whole shell waiting:
+  - A writable `TextField` fetches the clipboard's whole text every time the clipboard changes
+    (Qt before the fix for QTBUG-149610). The reply and dialer boxes are therefore
+    `TextEntry.qml`, built on `TextEdit`, which only looks at the offered formats.
+  - A `TextEdit` pastes the primary selection on a middle-button release, and publishes the
+    selected text as the primary selection after a selection by mouse. So no pointer event
+    reaches the plugin's `TextEdit`s at all: `TextShield.qml` lies on top, takes every button
+    in every combination, and places the cursor and selects through `TextEdit`'s own functions,
+    which touch neither.
+  - A `TextEdit` uses the clipboard directly for its paste, copy and cut keys, and publishes
+    the selection after any key it handles while text is selected. Those keys, the selecting
+    keys and undo are handled before `TextEdit` sees them, and no other key is left to it
+    while text is selected.
+
+  Paste (Ctrl+V, Shift+Insert, middle click) goes to the helper, which fetches the text outside
+  the shell, at most 20 kB and for at most two seconds; copy and cut go to `wl-copy`. The
+  message text (`MessageText.qml`) is behind the same shield and takes its copy keys the same
+  way. The same two limits apply to everything else the helper reads from the clipboard ("send
+  clipboard", "send copied files").
 - **Pairing takes two deliberate steps.** A request can come from any device on the network,
   under any name. The first key or click only opens it, with its whole fingerprint and what
   pairing allows; pairing is a separate row below. The notification says only that a device
@@ -239,7 +254,9 @@ sender or group name; never message text) is in that process's arguments, and in
 `omarchy-shell … openThread` call the redirect makes from it. Anything you type after
 `omarchy-shell io.github.sgatter.omatinuity` yourself (`dial`, `send`) is an argument like in
 any command. And any program running as you can talk to `tetherd`'s socket directly; the
-plugin's shell commands add nothing to that.
+plugin's shell commands add nothing to that. While an assistive technology is active, Qt's
+accessibility bridge offers its own paste, copy and cut for every object in the shell, the
+plugin's included, and uses the clipboard directly for them.
 
 ## Usage
 
@@ -335,5 +352,8 @@ qmllint -I "$OMARCHY_PATH/shell" BarWidget.qml Panel.qml
 python3 -m unittest discover -s tests
 ```
 
-The text box test runs in Qt's `qmltestrunner` (part of `qt6-declarative`) without opening a
-window, and is skipped where that is missing.
+The text tests run in Qt's `qmltestrunner` (part of `qt6-declarative`) without opening a window,
+and are skipped where that is missing. They run a second time on an X server, the only place
+where Qt has a primary selection to test against, if `xvfb-run` is installed or
+`OMATINUITY_TEST_DISPLAY` names one. Name only an X server of its own there, never your
+desktop's: the test replaces that server's clipboard and selection.
