@@ -98,7 +98,7 @@ def inside():
 
     out, err = run(CALL, answer)
     check(err == "", "backend wrote to stderr: %r" % err)
-    check(out and out[0] == "answer", "action was not printed: %r" % out)
+    check(out and out[0] == "answer /org/bluez/hci0/call1", "action and its call were not printed: %r" % out)
     app, _, icon, summary, body, actions, hints, _ = seen["notify"][0]
     check(summary == "Incoming call", "summary %r" % summary)
     check(body == "&lt;b&gt;Eve&lt;/b&gt; &amp; co · +15551234567", "body not escaped: %r" % body)

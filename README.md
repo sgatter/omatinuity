@@ -30,6 +30,7 @@ io.github.sgatter.omatinuity/
 ├── TextEntry.qml        the reply and dialer text box (see Security)
 ├── MessageText.qml      a message's text, selectable (see Security)
 ├── TextShield.qml       the only pointer input of those two (see Security)
+├── PasteGuard.qml       keeps a paste in the conversation it was asked for in
 ├── backend.py           talks to tetherd over $XDG_RUNTIME_DIR/tether/tetherd.sock
 ├── bin/tether-gtk       notification-click redirect (see below)
 ├── setup-bluetooth.sh   one-time Bluetooth setup for messages and calls
@@ -240,6 +241,14 @@ covered by `tests/`:
   photo is never picked. Screenshots and copied files are not followed through links, `send`
   wants a full path, a draft reply is dropped when you open a different conversation, and Enter
   in the dialer calls only a number you typed or a row you selected.
+- **A late answer is used only for what it was asked for.** The helper answers a moment after
+  it is asked, and the panel may show something else by then. A paste is tied to the
+  conversation, or the opening of the dialer, it was asked for in: it is cancelled when that is
+  left, closed or changed, and whatever still comes back is thrown away, so it cannot land in a
+  draft to someone else. A reply names its conversation when it is sent. Messages are shown only
+  in the conversation they were loaded for. Contacts can be called or written to only while they
+  answer what is in the search box, and a choice made on a call's notification applies to that
+  call only.
 - **Nothing lingers.** Call and pairing notifications are marked transient, so a caller's name
   and number are shown but not written to the notification history. Background refreshes never
   mark messages as read.

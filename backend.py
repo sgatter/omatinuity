@@ -855,6 +855,7 @@ def notify(req):
     closed, or this process is stopped because the call ended; the chosen
     action is printed on its own line."""
     key, window, summary, body, icon, actions, urgency = notification_text(req)
+    call_path = want_call_path(req.get("path"), required=True) if req.get("kind") == "call" else ""
     held = claim(key, window)
     if held is None:
         return {"ok": True, "shown": False}
@@ -885,7 +886,9 @@ def notify(req):
         if not shown["id"] or values[0] != shown["id"]:
             return
         if name == "ActionInvoked" and values[1] in ("answer", "hangup"):
-            print(values[1], flush=True)
+            # With the call it was offered for, so the widget cannot take it
+            # for a later call's.
+            print(values[1], call_path, flush=True)
         loop.quit()
 
     def stop(*_):
@@ -1002,7 +1005,11 @@ def handle(req):
     if cmd == "reply":
         return reply(want_thread(req.get("thread")), req.get("body"))
     if cmd == "contacts":
-        return contacts(req.get("query"))
+        # Handed back with the number the question came with, so the widget
+        # can tell this answer from the answer to an earlier search.
+        out = contacts(req.get("query"))
+        out["id"] = count(req.get("id"), 2 ** 31 - 1)
+        return out
     if cmd == "history":
         return call_history()
     if cmd == "dial":

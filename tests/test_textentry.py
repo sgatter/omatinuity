@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Runs tests/tst_textentry.qml in Qt's qmltestrunner (qt6-declarative): the
-panel's text never lets Qt read or publish the clipboard or the primary
-selection, by key or by pointer.
+"""Runs tests/tst_*.qml in Qt's qmltestrunner (qt6-declarative): the panel's
+text never lets Qt read or publish the clipboard or the primary selection, by
+key or by pointer, and a paste never lands in another conversation than the
+one it was asked for in.
 
 It runs once on the offscreen platform, which opens no window anywhere. Qt has
 no primary selection there, so it runs again on an X server when there is one
@@ -24,17 +25,23 @@ DISPLAY = os.environ.get("OMATINUITY_TEST_DISPLAY", "")
 
 # The ones the security rules rest on; all of them must have run and passed.
 MUST_PASS = (
-    "test_no_text_input_inside",
-    "test_paste_keys_never_paste_natively",
-    "test_a_middle_click_asks_instead_of_pasting",
-    "test_every_press_is_the_shields",
-    "test_no_gesture_pastes_natively",
-    "test_mouse_selection",
-    "test_keyboard_selection",
-    "test_no_key_leaves_a_selection_for_qt_to_publish",
-    "test_copy_and_cut_ask_instead_of_using_qt",
-    "test_message_text_selects_and_copies_without_qt",
-    "test_message_text_cannot_be_changed",
+    "TextEntry::test_no_text_input_inside",
+    "TextEntry::test_paste_keys_never_paste_natively",
+    "TextEntry::test_a_middle_click_asks_instead_of_pasting",
+    "TextEntry::test_every_press_is_the_shields",
+    "TextEntry::test_no_gesture_pastes_natively",
+    "TextEntry::test_mouse_selection",
+    "TextEntry::test_keyboard_selection",
+    "TextEntry::test_no_key_leaves_a_selection_for_qt_to_publish",
+    "TextEntry::test_copy_and_cut_ask_instead_of_using_qt",
+    "TextEntry::test_message_text_selects_and_copies_without_qt",
+    "TextEntry::test_message_text_cannot_be_changed",
+    "PasteGuard::test_a_paste_reaches_the_box_that_asked",
+    "PasteGuard::test_switching_conversation_discards_it",
+    "PasteGuard::test_leaving_and_coming_back_discards_it",
+    "PasteGuard::test_cancelling_discards_it_and_blocks_until_it_is_back",
+    "PasteGuard::test_a_box_that_lost_focus_gets_nothing",
+    "PasteGuard::test_the_dialer_is_tied_to_its_opening",
 )
 
 
@@ -48,12 +55,12 @@ class TextEntry(unittest.TestCase):
         env.update(QT_QPA_PLATFORM=platform, QT_QUICK_BACKEND="software")
         if display:
             env["DISPLAY"] = display
-        r = subprocess.run([*prefix, RUNNER, "-input", str(TESTS / "tst_textentry.qml")],
+        r = subprocess.run([*prefix, RUNNER, "-input", str(TESTS)],
                            capture_output=True, text=True, timeout=300, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertRegex(r.stdout, r"Totals: \d+ passed, 0 failed, %d skipped" % skipped)
         for name in MUST_PASS:
-            self.assertIn("PASS   : qmltestrunner::TextEntry::%s()" % name, r.stdout)
+            self.assertIn("PASS   : qmltestrunner::%s()" % name, r.stdout)
         return r.stdout
 
     def test_without_a_display(self):

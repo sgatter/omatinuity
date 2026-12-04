@@ -215,13 +215,36 @@ Item {
   // Pasting into the panel's text boxes. TextEntry never lets Qt read the
   // clipboard; the helper fetches the text instead, with a size and a time
   // limit and outside the shell's GUI thread, and the box takes what fits.
-  property var _pasteTarget: null
+  //
+  // That takes up to two seconds, and the box that asked may by then be for
+  // something else: the reply box is one box for every conversation. So the
+  // paste is tied to what the box was for when it asked (PasteGuard), the
+  // text is thrown away unless that still holds, and opening, leaving or
+  // closing a conversation or the dialer cancels it outright.
+  PasteGuard { id: pasteGuard }
 
   function paste(target, primary) {
-    if (!target || pasteProcess.running) return false
-    _pasteTarget = target
+    if (!pasteGuard.ask(target)) return false
+    pasteWatchdog.restart()
     submit(pasteProcess, { cmd: "paste", primary: primary === true })
     return true
+  }
+
+  function cancelPaste() {
+    pasteGuard.cancel()
+    if (pasteProcess.running) pasteProcess.running = false
+  }
+
+  Timer {
+    // The helper gives up after two seconds. Should it never report back at
+    // all, the guard must not stay taken.
+    id: pasteWatchdog
+    interval: 6000
+    onTriggered: {
+      if (!pasteGuard.busy) return
+      if (pasteProcess.running) pasteProcess.running = false
+      pasteGuard.settle()
+    }
   }
 
   function callLabel(call) {
@@ -252,6 +275,7 @@ Item {
   property string _conversationRaw: ""
 
   function openConversation(thread) {
+    cancelPaste()
     openThread = validThread(thread) ? String(thread) : ""
     conversation = []
     _conversationRaw = ""
@@ -260,6 +284,7 @@ Item {
   }
 
   function closeConversation() {
+    cancelPaste()
     openThread = ""
     conversation = []
     _conversationRaw = ""
@@ -286,9 +311,30 @@ Item {
     return true
   }
 
+  // Searches overlap while someone types. Each goes out with a number and
+  // only the answer to the latest one is taken; `contactQuery` then says which
+  // search the contacts shown answer, so the panel can keep a row from being
+  // used while it still shows the answer to an earlier one.
+  property int _contactSerial: 0
+  property string _contactAsked: ""
+  property string contactQuery: ""
+
   function searchContacts(query) {
     contactProcess.running = false
-    submit(contactProcess, { cmd: "contacts", query: String(query || "") })
+    _contactSerial += 1
+    _contactAsked = String(query || "")
+    submit(contactProcess, { cmd: "contacts", query: _contactAsked, id: _contactSerial })
+  }
+
+  function clearContacts() {
+    _contactSerial += 1
+    contactResults = []
+    contactQuery = ""
+  }
+
+  function callAt(path) {
+    for (var i = 0; i < calls.length; i++) if (calls[i].path === path) return calls[i]
+    return null
   }
 
   function loadHistory() {
@@ -393,13 +439,15 @@ Item {
     id: pasteProcess
     stdout: StdioCollector { id: pasteStdout; waitForEnd: true }
     onExited: function(exitCode) {
+      pasteWatchdog.stop()
+      // The box that asked, if it is still focused and still for the same
+      // conversation or the same opening of the dialer; otherwise nothing.
+      var target = pasteGuard.settle()
+      if (!target) return
       var r = {}
       try { r = JSON.parse(String(pasteStdout.text || "{}")) } catch (e) { r = {} }
-      var target = root._pasteTarget
-      root._pasteTarget = null
-      // Only into the box that asked, and only while it is still being typed in.
-      if (r.ok === true && target && target.activeFocus) target.insertText(String(r.text || ""))
-      else if (r.ok !== true) root.flash(String(r.message || "Could not paste"))
+      if (r.ok === true) target.insertText(String(r.text || ""))
+      else root.flash(String(r.message || "Could not paste"))
     }
   }
 
@@ -408,9 +456,13 @@ Item {
     property string callPath: ""
     stdout: SplitParser {
       onRead: function(line) {
-        var choice = String(line).trim()
-        if (choice === "answer") root.answer(callNotifyProcess.callPath)
-        else if (choice === "hangup") root.hangup(callNotifyProcess.callPath)
+        // "answer <call>" or "hangup <call>". The call is named so that a
+        // choice made on an earlier call's notification, arriving late, is
+        // never applied to the call that rings now.
+        var parts = String(line).trim().split(" ")
+        if (parts.length !== 2 || parts[1] !== callNotifyProcess.callPath || !root.callAt(parts[1])) return
+        if (parts[0] === "answer") root.answer(parts[1])
+        else if (parts[0] === "hangup") root.hangup(parts[1])
       }
     }
   }
@@ -429,7 +481,11 @@ Item {
           root._conversationRaw = raw
           root.conversation = r.messages || []
         }
-      } else if (!r.ok) root.flash(String(r.message || "Could not load the conversation"))
+      } else if (r.ok) {
+        // It answered for a conversation that has been left since. The one
+        // open now was not asked for while this was running, so ask now.
+        if (root.openThread !== "") root.loadConversation()
+      } else root.flash(String(r.message || "Could not load the conversation"))
     }
   }
 
@@ -439,7 +495,10 @@ Item {
     onExited: function(exitCode) {
       var r = {}
       try { r = JSON.parse(String(contactStdout.text || "{}")) } catch (e) { r = {} }
-      root.contactResults = r.ok ? (r.contacts || []) : []
+      // Only the answer to the search asked last; an earlier one is dropped.
+      if (r.ok !== true || r.id !== root._contactSerial) return
+      root.contactResults = r.contacts || []
+      root.contactQuery = root._contactAsked
     }
   }
 

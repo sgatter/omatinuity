@@ -91,7 +91,7 @@ Panel {
     var i
     if (view === "dial") {
       if (dialNumber !== "") out.push({ kind: "dialnumber", data: { number: dialNumber } })
-      var list = dialQuery === "" ? tether.history : tether.contactResults
+      var list = dialQuery === "" ? tether.history : (contactsFresh ? tether.contactResults : [])
       for (i = 0; i < list.length; i++) out.push({ kind: dialQuery === "" ? "history" : "contact", data: list[i] })
       return out
     }
@@ -131,6 +131,20 @@ Panel {
   // The conversation the text in the reply box was written for.
   property string draftThread: ""
 
+  // The two text boxes serve one conversation, or one opening of the dialer,
+  // at a time. This number grows every time that changes, and is part of each
+  // box's pasteContext: a paste that was asked for before is thrown away, and
+  // cancelled, rather than land in what the box is for now.
+  property int boxSerial: 0
+  function retireBoxes() {
+    boxSerial += 1
+    tether.cancelPaste()
+  }
+
+  // The contacts shown answer what is in the dialer's box right now, not an
+  // earlier search. Only then can one of them be called or written to.
+  readonly property bool contactsFresh: dialQuery.trim() !== "" && tether.contactQuery === dialQuery.trim()
+
   // Pairing hands a device the clipboard, file transfer and more, and any
   // device on the network can ask, under any name. So one key or one click
   // never pairs: the first only opens the request, with its whole fingerprint;
@@ -162,8 +176,12 @@ Panel {
 
   function confirmPairing(fingerprint) {
     if (tooSoon() || pairingToConfirm !== String(fingerprint)) return
+    // Another action still running: say so, and leave the request open.
+    if (!tether.accept(fingerprint)) {
+      tether.flash("Busy, try again in a moment")
+      return
+    }
     pairingToConfirm = ""
-    tether.accept(fingerprint)
   }
 
   function glyph(cp) { return String.fromCodePoint(cp) }
@@ -224,6 +242,7 @@ Panel {
     else if (kind === "dialnumber") tether.dial(data.number)
     else if (kind === "history") tether.dial(data.number)
     else if (kind === "contact") {
+      if (!contactsFresh) return
       if (data.number && tether.callsReady) tether.dial(data.number)
       else openConversation(data.address, data.name, data.label)
     }
@@ -244,6 +263,7 @@ Panel {
   }
 
   function openConversation(thread, name, label) {
+    retireBoxes()
     threadLabelOverride = String(label || "")
     threadTitleOverride = String(name || label || "")
     // A draft belongs to the conversation it was typed in.
@@ -260,9 +280,10 @@ Panel {
   }
 
   function openDialer() {
+    retireBoxes()
     dialQuery = ""
     dialField.text = ""
-    tether.contactResults = []
+    tether.clearContacts()
     tether.loadHistory()
     view = "dial"
     cursorActive = false
@@ -271,6 +292,7 @@ Panel {
   }
 
   function backToMain() {
+    retireBoxes()
     if (view === "thread") tether.closeConversation()
     followLatest = false
     view = "main"
@@ -364,6 +386,7 @@ Panel {
   }
 
   onOpenedChanged: if (opened) {
+    retireBoxes()
     followLatest = false
     view = "main"
     cursorActive = false
@@ -373,6 +396,7 @@ Panel {
     tether.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   } else {
+    retireBoxes()
     tether.closeConversation()
     pairingToConfirm = ""
   }
@@ -813,6 +837,7 @@ Panel {
             Entry {
               id: replyField
               Layout.fillWidth: true
+              pasteContext: "reply " + root.boxSerial + " " + tether.openThread
               maxLines: 4
               maxLength: 5000
               placeholderText: "iMessage / SMS — Enter to send, Esc to go back"
@@ -842,6 +867,7 @@ Panel {
             id: dialField
             visible: root.view === "dial"
             width: parent.width
+            pasteContext: "dial " + root.boxSerial
             maxLength: 64
             placeholderText: "Name or number"
             hasCursor: root.cursorActive && root.focusSection === "header" && root.view === "dial"
@@ -908,6 +934,8 @@ Panel {
                 required property var modelData
                 required property int index
                 flatIndex: root.rowOffset("contact") + index
+                // Dimmed and unusable while they still answer an earlier search.
+                enabled: root.contactsFresh
                 glyphText: root.glyph(0xF0004)
                 title: String(modelData.name)
                 detail: String(modelData.label || "")

@@ -464,7 +464,7 @@ class TextBoxes(unittest.TestCase):
             self.assertNotIn("canPaste", code, qml.name)
 
     def test_the_text_components_need_nothing_but_qtquick(self):
-        for name in ("TextEntry.qml", "TextShield.qml", "MessageText.qml"):
+        for name in ("TextEntry.qml", "TextShield.qml", "MessageText.qml", "PasteGuard.qml"):
             imports = [l for l in (ROOT / name).read_text().splitlines() if l.startswith("import ")]
             self.assertEqual(imports, ["import QtQuick"], name)
 
@@ -655,6 +655,95 @@ class OtherFiles(unittest.TestCase):
 
     def test_an_error_reply_is_not_taken_for_a_status(self):
         self.assertIn('typeof s.installed !== "boolean"', (ROOT / "Service.qml").read_text())
+
+
+class LateAnswers(unittest.TestCase):
+    """The helper answers a moment after it was asked, and the panel may be
+    showing something else by then. An answer is used only for what it was
+    asked for (how PasteGuard decides is tests/tst_pasteguard.qml)."""
+
+    def setUp(self):
+        self.service = (ROOT / "Service.qml").read_text()
+        self.panel = (ROOT / "Panel.qml").read_text()
+
+    def body(self, source, opening):
+        """The text of the block that starts with `opening`."""
+        start = source.index(opening)
+        depth, i = 0, source.index("{", start)
+        while True:
+            depth += {"{": 1, "}": -1}.get(source[i], 0)
+            if depth == 0:
+                return source[start:i + 1]
+            i += 1
+
+    def test_a_paste_goes_through_the_guard(self):
+        self.assertNotIn("_pasteTarget", self.service)
+        self.assertIn("if (!pasteGuard.ask(target)) return false", self.body(self.service, "function paste(target, primary)"))
+        landing = self.body(self.service, "Request {\n    id: pasteProcess")
+        self.assertIn("var target = pasteGuard.settle()", landing)
+        self.assertLess(landing.index("pasteGuard.settle()"), landing.index("insertText"))
+        self.assertEqual(self.service.count("insertText("), 1)
+
+    def test_a_conversation_opened_or_closed_cancels_a_paste(self):
+        for function in ("function openConversation(thread)", "function closeConversation()"):
+            self.assertIn("cancelPaste()", self.body(self.service, function), function)
+        cancel = self.body(self.service, "function cancelPaste()")
+        self.assertIn("pasteGuard.cancel()", cancel)
+        self.assertIn("pasteProcess.running = false", cancel)
+
+    def test_each_box_says_what_it_is_for(self):
+        self.assertIn('pasteContext: "reply " + root.boxSerial + " " + tether.openThread', self.body(self.panel, "id: replyField"))
+        self.assertIn('pasteContext: "dial " + root.boxSerial', self.body(self.panel, "id: dialField"))
+
+    def test_every_change_of_what_a_box_is_for_retires_it(self):
+        retire = self.body(self.panel, "function retireBoxes()")
+        self.assertIn("boxSerial += 1", retire)
+        self.assertIn("tether.cancelPaste()", retire)
+        for function in ("function openConversation(thread, name, label)", "function openDialer()", "function backToMain()"):
+            self.assertIn("retireBoxes()", self.body(self.panel, function), function)
+        opened = self.panel[self.panel.index("onOpenedChanged: if (opened) {"):self.panel.index("onRowsChanged:")]
+        self.assertEqual(opened.count("retireBoxes()"), 2)
+        self.assertEqual(self.panel.count("boxSerial += 1"), 1)
+
+    def test_a_contact_search_is_answered_with_its_number(self):
+        real = backend.simple
+        backend.simple = lambda payload, want: {"contacts": []}
+        try:
+            self.assertEqual(backend.handle({"cmd": "contacts", "query": "ma", "id": 7})["id"], 7)
+            for odd, echoed in ((None, 0), (-1, 0), ([7], 0), ({"a": 1}, 0), (2 ** 40, 2 ** 31 - 1)):
+                self.assertEqual(backend.handle({"cmd": "contacts", "query": "ma", "id": odd})["id"], echoed, repr(odd))
+            self.assertEqual(backend.handle({"cmd": "contacts", "query": "ma"})["id"], 0)
+        finally:
+            backend.simple = real
+
+    def test_only_the_latest_search_is_shown_and_only_a_current_one_used(self):
+        search = self.body(self.service, "function searchContacts(query)")
+        self.assertIn("_contactSerial += 1", search)
+        self.assertIn("id: _contactSerial", search)
+        self.assertIn("if (r.ok !== true || r.id !== root._contactSerial) return", self.body(self.service, "Request {\n    id: contactProcess"))
+        self.assertIn("readonly property bool contactsFresh: dialQuery.trim() !== \"\" && tether.contactQuery === dialQuery.trim()", self.panel)
+        self.assertIn("if (!contactsFresh) return", self.panel)
+        self.assertIn("enabled: root.contactsFresh", self.panel)
+        self.assertIn("(contactsFresh ? tether.contactResults : [])", self.panel)
+
+    def test_a_notification_choice_names_its_call(self):
+        self.assertIn("print(values[1], call_path, flush=True)", (ROOT / "backend.py").read_text())
+        reader = self.body(self.service, "Request {\n    id: callNotifyProcess")
+        self.assertIn("parts[1] !== callNotifyProcess.callPath", reader)
+        self.assertIn("!root.callAt(parts[1])", reader)
+        self.assertNotIn("root.answer(callNotifyProcess.callPath)", reader)
+
+    def test_a_reply_is_tied_to_its_conversation_when_it_is_sent(self):
+        self.assertIn('runAction({ cmd: "reply", thread: openThread, body: text })', self.service)
+
+    def test_an_answer_for_a_conversation_left_is_not_shown(self):
+        landing = self.body(self.service, "Request {\n    id: conversationProcess")
+        self.assertIn("if (r.ok && r.thread === root.openThread) {", landing)
+        self.assertEqual(landing.count("root.conversation = "), 1)
+
+    def test_pairing_is_only_closed_once_it_was_sent(self):
+        confirm = self.body(self.panel, "function confirmPairing(fingerprint)")
+        self.assertLess(confirm.index("tether.accept(fingerprint)"), confirm.index('pairingToConfirm = ""'))
 
 
 if __name__ == "__main__":

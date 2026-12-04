@@ -42,6 +42,9 @@ FocusScope {
   property real topPadding: 0
   property real bottomPadding: 0
   property Item background: null
+  // What this box is for at the moment, in its owner's words. A paste asked
+  // for under one value is thrown away under another; see PasteGuard.qml.
+  property string pasteContext: ""
   readonly property bool hovered: hover.hovered
 
   signal accepted()
