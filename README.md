@@ -229,7 +229,8 @@ covered by `tests/`:
   the shell, at most 20 kB and for at most two seconds; copy and cut go to `wl-copy`. The
   message text (`MessageText.qml`) is behind the same shield and takes its copy keys the same
   way. The same two limits apply to everything else the helper reads from the clipboard ("send
-  clipboard", "send copied files").
+  clipboard", "send copied files"). The `wl-paste` it reads from is tied to the helper, so one
+  that is stopped early does not leave it behind.
 - **Pairing takes two deliberate steps.** A request can come from any device on the network,
   under any name. The first key or click only opens it, with its whole fingerprint and what
   pairing allows; pairing is a separate row below. The notification says only that a device
@@ -242,16 +243,20 @@ covered by `tests/`:
   wants a full path, a draft reply is dropped when you open a different conversation, and Enter
   in the dialer calls only a number you typed or a row you selected.
 - **A late answer is used only for what it was asked for.** The helper answers a moment after
-  it is asked, and the panel may show something else by then. A paste is tied to the
-  conversation, or the opening of the dialer, it was asked for in: it is cancelled when that is
-  left, closed or changed, and whatever still comes back is thrown away, so it cannot land in a
-  draft to someone else. A reply names its conversation when it is sent. Messages are shown only
-  in the conversation they were loaded for. Contacts can be called or written to only while they
-  answer what is in the search box, and a choice made on a call's notification applies to that
-  call only.
-- **Nothing lingers.** Call and pairing notifications are marked transient, so a caller's name
-  and number are shown but not written to the notification history. Background refreshes never
-  mark messages as read.
+  it is asked, and the panel may show something else by then.
+  - A paste is tied to its request and to the conversation, or the opening of the dialer, it
+    was asked for in. Each request has a number, which the helper returns with the text.
+    Leaving, closing or changing the conversation gives the paste up and stops its helper, and
+    so does taking longer than six seconds; a helper that has not stopped three seconds after
+    that is killed. Only one paste runs at a time, and the next may start only when the
+    previous helper has really exited: stopping a process takes a moment, and its answer may
+    be written already. Whatever still comes back is thrown away, so it cannot land in a
+    draft to someone else or be taken for a later paste. A paste that fails says so.
+  - A reply names its conversation when it is sent. Messages are shown only in the
+    conversation they were loaded for. Contact searches run one at a time and each answer
+    carries the number of its search; contacts can be called or written to only while they
+    answer what is in the search box. A choice made on a call's notification applies to that
+    call only.
 
 Also: the helper runs as `/usr/bin/python3 -I` and only talks to a `tetherd` socket owned by
 your user; lock files live in a private directory under `$XDG_RUNTIME_DIR`, never in `/tmp`;
@@ -366,3 +371,10 @@ and are skipped where that is missing. They run a second time on an X server, th
 where Qt has a primary selection to test against, if `xvfb-run` is installed or
 `OMATINUITY_TEST_DISPLAY` names one. Name only an X server of its own there, never your
 desktop's: the test replaces that server's clipboard and selection.
+
+`tests/test_paste_race.py` runs the plugin's own `Service.qml` in a Quickshell of its own,
+against a stand-in helper that answers and then refuses to stop, and once more with a helper
+that cannot be started. It opens no window, touches neither `tetherd` nor the clipboard, and
+gives that Quickshell a runtime folder of its own, so nothing is left behind; it needs
+Quickshell and a Wayland session and is skipped without them. It works with real timers, so it
+takes about ten seconds and can fail on a machine under heavy load.

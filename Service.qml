@@ -145,6 +145,14 @@ Item {
   // as one JSON line, never into its arguments: /proc/<pid>/cmdline is
   // readable by other local accounts, and requests hold message text, phone
   // numbers and names.
+  // `payload` is written when a process of this object starts, and a start
+  // asked for while a process still exists is held back by Quickshell until
+  // that one has gone. What is submitted therefore goes to whichever process
+  // starts next. Paste and contact search, whose answers end up in what the
+  // user types or picks, submit only when no process exists. The call
+  // notification and the copy stop the helper before theirs and submit at
+  // once; each comes from one event (a status poll, a key or a click), long
+  // after that helper started, and a notification's answer names its call.
   component Request: Process {
     property string payload: ""
     stdinEnabled: true
@@ -217,34 +225,83 @@ Item {
   // limit and outside the shell's GUI thread, and the box takes what fits.
   //
   // That takes up to two seconds, and the box that asked may by then be for
-  // something else: the reply box is one box for every conversation. So the
-  // paste is tied to what the box was for when it asked (PasteGuard), the
-  // text is thrown away unless that still holds, and opening, leaving or
-  // closing a conversation or the dialer cancels it outright.
+  // something else: the reply box is one box for every conversation. So a
+  // paste is tied to its request and to what the box was for (PasteGuard):
+  //
+  //  - Each request has a number. The helper is sent it and returns it with
+  //    the text, and every step below names it.
+  //  - Giving a paste up (the user moved on, or it took too long) asks the
+  //    helper to stop and, if it does not, kills it. It does not free the
+  //    guard: Quickshell stops a process by sending it a signal and tells us
+  //    later that it has exited, and its answer may be in the pipe already.
+  //  - The guard is free again only when that exit, or the news that the
+  //    helper could not be started, has arrived. Until then no other paste
+  //    is started, so there is never a second helper whose exit the first
+  //    one's could be taken for.
   PasteGuard { id: pasteGuard }
+  // A paste's helper has not gone yet. Nothing in the panel reads this; it is
+  // for tests/harness/shell.qml, which has to wait for exactly that.
+  readonly property bool pasteBusy: pasteGuard.busy
+
+  // How long a paste may take before it is given up, and how long its helper
+  // then has to stop when asked before it is killed.
+  property int pasteTimeoutMs: 6000
+  property int pasteKillMs: 3000
 
   function paste(target, primary) {
-    if (!pasteGuard.ask(target)) return false
-    pasteWatchdog.restart()
-    submit(pasteProcess, { cmd: "paste", primary: primary === true })
+    var id = pasteGuard.ask(target)
+    if (id === 0) {
+      // Taken. A paste that is still wanted will arrive, say why not, or be
+      // dropped because its box is no longer the place it was asked for;
+      // asking again adds nothing. One that was given up leaves its helper a
+      // moment to go (three seconds at the most) with nothing to show for
+      // it, so that case is said.
+      if (target && pasteGuard.busy && !pasteGuard.wanted) flash("Try pasting again in a moment")
+      return false
+    }
+    pasteProcess.runId = id
+    pasteTimeout.runId = id
+    pasteTimeout.restart()
+    submit(pasteProcess, { cmd: "paste", primary: primary === true, id: id })
     return true
   }
 
-  function cancelPaste() {
-    pasteGuard.cancel()
+  // Request `id` is given up: its text will not be used, and its helper is
+  // stopped. The guard stays taken until the helper has gone.
+  function abandonPaste(id) {
+    if (id === 0 || pasteGuard.currentId !== id) return
+    pasteGuard.abandon(id)
+    pasteTimeout.stop()
     if (pasteProcess.running) pasteProcess.running = false
+    if (!pasteKill.running || pasteKill.runId !== id) {
+      pasteKill.runId = id
+      pasteKill.restart()
+    }
+  }
+
+  function cancelPaste() {
+    abandonPaste(pasteGuard.currentId)
   }
 
   Timer {
-    // The helper gives up after two seconds. Should it never report back at
-    // all, the guard must not stay taken.
-    id: pasteWatchdog
-    interval: 6000
+    // Too long: the helper itself gives up after two seconds.
+    id: pasteTimeout
+    property int runId: 0
+    interval: root.pasteTimeoutMs
     onTriggered: {
-      if (!pasteGuard.busy) return
-      if (pasteProcess.running) pasteProcess.running = false
-      pasteGuard.settle()
+      var waited = pasteGuard.wanted && pasteGuard.currentId === runId
+      root.abandonPaste(runId)
+      if (waited) root.flash("Could not paste")
     }
+  }
+
+  Timer {
+    // Asked to stop and still there: SIGKILL, which cannot be ignored. Its
+    // exit then arrives like any other and frees the guard.
+    id: pasteKill
+    property int runId: 0
+    interval: root.pasteKillMs
+    onTriggered: if (pasteGuard.currentId === runId && pasteProcess.running) pasteProcess.signal(9)
   }
 
   function callLabel(call) {
@@ -315,19 +372,35 @@ Item {
   // only the answer to the latest one is taken; `contactQuery` then says which
   // search the contacts shown answer, so the panel can keep a row from being
   // used while it still shows the answer to an earlier one.
+  //
+  // One helper at a time. A search asked for while one is under way stops
+  // that helper, whose answer nobody wants any more, and waits; the search
+  // asked for last is started when the helper has gone (it exited, or could
+  // not be started). Nothing is submitted while a helper exists; see Request.
   property int _contactSerial: 0
   property string _contactAsked: ""
+  property bool _contactWaiting: false
   property string contactQuery: ""
 
   function searchContacts(query) {
-    contactProcess.running = false
     _contactSerial += 1
     _contactAsked = String(query || "")
+    if (contactProcess.running) {
+      _contactWaiting = true
+      contactProcess.running = false
+    } else {
+      startContactSearch()
+    }
+  }
+
+  function startContactSearch() {
+    _contactWaiting = false
     submit(contactProcess, { cmd: "contacts", query: _contactAsked, id: _contactSerial })
   }
 
   function clearContacts() {
     _contactSerial += 1
+    _contactWaiting = false
     contactResults = []
     contactQuery = ""
   }
@@ -437,17 +510,39 @@ Item {
 
   Request {
     id: pasteProcess
+    // The request this process was started for. A process is only ever
+    // started while the guard is free, so this is also the one that exits.
+    property int runId: 0
     stdout: StdioCollector { id: pasteStdout; waitForEnd: true }
-    onExited: function(exitCode) {
-      pasteWatchdog.stop()
-      // The box that asked, if it is still focused and still for the same
-      // conversation or the same opening of the dialer; otherwise nothing.
-      var target = pasteGuard.settle()
-      if (!target) return
-      var r = {}
-      try { r = JSON.parse(String(pasteStdout.text || "{}")) } catch (e) { r = {} }
+    onExited: function() {
+      pasteTimeout.stop()
+      pasteKill.stop()
+      var r = null
+      try { r = JSON.parse(String(pasteStdout.text || "{}")) } catch (e) { r = null }
+      if (r === null || typeof r !== "object") r = {}
+      var answerId = typeof r.id === "number" ? r.id : 0
+      var wanted = pasteGuard.wanted && pasteGuard.currentId === runId
+      // The helper has exited: only now is the guard free again. The box is
+      // returned only if this request was not given up, the text carries this
+      // request's number, and the box is still focused and for the same
+      // conversation or the same opening of the dialer.
+      var target = pasteGuard.finished(runId, answerId)
+      if (!target) {
+        // Still wanted, and the helper left without an answer to this
+        // request (it crashed, or said something unreadable): say so.
+        if (wanted && answerId !== runId) root.flash("Could not paste")
+        return
+      }
       if (r.ok === true) target.insertText(String(r.text || ""))
       else root.flash(String(r.message || "Could not paste"))
+    }
+    // A helper that could not be started never exits; Quickshell only says
+    // that nothing is running. After an exit this finds the guard free.
+    onRunningChanged: {
+      if (running) return
+      pasteTimeout.stop()
+      pasteKill.stop()
+      if (pasteGuard.gone(runId)) root.flash("Could not paste")
     }
   }
 
@@ -496,10 +591,16 @@ Item {
       var r = {}
       try { r = JSON.parse(String(contactStdout.text || "{}")) } catch (e) { r = {} }
       // Only the answer to the search asked last; an earlier one is dropped.
-      if (r.ok !== true || r.id !== root._contactSerial) return
-      root.contactResults = r.contacts || []
-      root.contactQuery = root._contactAsked
+      if (r !== null && typeof r === "object" && r.ok === true && r.id === root._contactSerial) {
+        root.contactResults = r.contacts || []
+        root.contactQuery = root._contactAsked
+      }
+      // This helper has exited: now the search that waited for it may start.
+      if (root._contactWaiting) root.startContactSearch()
     }
+    // A helper that could not be started never exits. (After an exit, the
+    // waiting search was started just above and this finds nothing to do.)
+    onRunningChanged: if (!running && root._contactWaiting) root.startContactSearch()
   }
 
   Request {

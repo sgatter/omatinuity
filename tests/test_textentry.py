@@ -37,11 +37,20 @@ MUST_PASS = (
     "TextEntry::test_message_text_selects_and_copies_without_qt",
     "TextEntry::test_message_text_cannot_be_changed",
     "PasteGuard::test_a_paste_reaches_the_box_that_asked",
+    "PasteGuard::test_every_request_has_its_own_number",
+    "PasteGuard::test_given_up_is_not_given_back",
+    "PasteGuard::test_an_event_for_another_request_is_ignored",
+    "PasteGuard::test_an_answer_with_another_number_is_thrown_away",
+    "PasteGuard::test_a_helper_that_never_started_gives_the_guard_back",
     "PasteGuard::test_switching_conversation_discards_it",
     "PasteGuard::test_leaving_and_coming_back_discards_it",
-    "PasteGuard::test_cancelling_discards_it_and_blocks_until_it_is_back",
+    "PasteGuard::test_navigation_gives_it_up_and_still_blocks",
+    "PasteGuard::test_one_at_a_time",
     "PasteGuard::test_a_box_that_lost_focus_gets_nothing",
     "PasteGuard::test_the_dialer_is_tied_to_its_opening",
+    "PasteGuard::test_numbers_start_over_before_they_run_out_and_never_at_zero",
+    "PasteGuard::test_a_box_that_no_longer_exists_gets_nothing_and_frees_the_guard",
+    "PasteGuard::test_nothing_under_way_is_nothing",
 )
 
 

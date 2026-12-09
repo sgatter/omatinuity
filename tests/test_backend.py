@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -338,6 +339,71 @@ class BoundedReads(unittest.TestCase):
         self.assertLess(len(data), 100)
         self.assertLess(time.monotonic() - started, 5)
 
+    @staticmethod
+    def still_our_child(pid):
+        """Whether `pid` is still the `sleep 60` started below, and running."""
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as f:
+                argv = f.read()
+            with open("/proc/%d/stat" % pid) as f:
+                state = f.read().rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            return False
+        return argv == b"sleep\x0060\x00" and state != "Z"
+
+    def stop_a_reading_helper(self, sig):
+        """Start something that reads the way the helper reads the clipboard,
+        from a child that never answers; stop it with `sig`; say whether the
+        child is still there five seconds later."""
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('backend', sys.argv[1])\n"
+                "backend = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(backend)\n"
+                "backend.bounded_output(['sleep', '60'], 10, 60)\n")
+        parent = subprocess.Popen([sys.executable, "-I", "-B", "-c", code, str(ROOT / "backend.py")],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        child = None
+        try:
+            deadline = time.monotonic() + 10
+            while child is None and time.monotonic() < deadline:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        with open("/proc/%s/stat" % entry) as f:
+                            fields = f.read().rsplit(")", 1)[1].split()
+                    except (OSError, IndexError):
+                        continue
+                    if int(fields[1]) == parent.pid and self.still_our_child(int(entry)):
+                        child = int(entry)
+                time.sleep(0.02)
+            self.assertIsNotNone(child, "the reader started no child")
+            parent.send_signal(sig)
+            parent.wait(timeout=10)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if not self.still_our_child(child):
+                    return False
+                time.sleep(0.05)
+            return True
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+            parent.wait(timeout=10)
+            if child is not None and self.still_our_child(child):
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def test_a_helper_asked_to_stop_takes_its_child_with_it(self):
+        # The widget stops a paste's helper it no longer wants. wl-paste must
+        # not stay behind, waiting on the clipboard's owner.
+        self.assertFalse(self.stop_a_reading_helper(signal.SIGTERM))
+
+    def test_a_helper_that_is_killed_takes_its_child_with_it(self):
+        self.assertFalse(self.stop_a_reading_helper(signal.SIGKILL))
+
     def test_a_missing_program_is_an_error_not_a_crash(self):
         self.assertEqual(backend.bounded_output(["/nonexistent/wl-paste"], 10, 1.0), (b"", "error"))
 
@@ -666,30 +732,130 @@ class LateAnswers(unittest.TestCase):
         self.service = (ROOT / "Service.qml").read_text()
         self.panel = (ROOT / "Panel.qml").read_text()
 
-    def body(self, source, opening):
-        """The text of the block that starts with `opening`."""
-        start = source.index(opening)
-        depth, i = 0, source.index("{", start)
+    def body(self, source, marker):
+        """The text of the braced block that `marker` begins, when a brace
+        follows on its line (`function f()`, `Request {`); otherwise the block
+        that `marker` stands in (`id: name` gives the object with that id)."""
+        at = source.index(marker)
+        line_end = source.find("\n", at)
+        line_end = len(source) if line_end == -1 else line_end
+        opening = source.find("{", at, line_end)
+        if opening == -1:
+            depth, opening = 0, at
+            while True:
+                opening -= 1
+                if opening < 0:
+                    raise ValueError("%r is in no block" % marker)
+                if source[opening] == "}":
+                    depth += 1
+                elif source[opening] == "{":
+                    if depth == 0:
+                        break
+                    depth -= 1
+            start = source.rfind("\n", 0, opening) + 1
+        else:
+            start = at
+        depth, i = 0, opening
         while True:
             depth += {"{": 1, "}": -1}.get(source[i], 0)
             if depth == 0:
                 return source[start:i + 1]
             i += 1
 
-    def test_a_paste_goes_through_the_guard(self):
+    def test_the_block_cutter_cuts_blocks(self):
+        source = "A {\n  B {\n    id: b\n    x: 1\n  }\n  function f() {\n    if (y) { z() }\n  }\n  C { id: c }\n}\n"
+        self.assertEqual(self.body(source, "id: b"), "  B {\n    id: b\n    x: 1\n  }")
+        self.assertEqual(self.body(source, "function f()"), "function f() {\n    if (y) { z() }\n  }")
+        self.assertEqual(self.body(source, "id: c"), "  C { id: c }")
+        self.assertEqual(self.body(source, "B {"), "B {\n    id: b\n    x: 1\n  }")
+        timeout = self.body(self.service, "id: pasteTimeout")
+        self.assertTrue(timeout.lstrip().startswith("Timer {"))
+        self.assertNotIn("pasteKill", timeout.replace("root.abandonPaste", ""))
+        self.assertNotIn("function callLabel", self.body(self.service, "id: pasteKill"))
+
+    def test_a_paste_is_started_only_with_the_guard_and_its_number(self):
         self.assertNotIn("_pasteTarget", self.service)
-        self.assertIn("if (!pasteGuard.ask(target)) return false", self.body(self.service, "function paste(target, primary)"))
-        landing = self.body(self.service, "Request {\n    id: pasteProcess")
-        self.assertIn("var target = pasteGuard.settle()", landing)
-        self.assertLess(landing.index("pasteGuard.settle()"), landing.index("insertText"))
+        asking = self.body(self.service, "function paste(target, primary)")
+        self.assertIn("var id = pasteGuard.ask(target)", asking)
+        refused = self.body(asking, "if (id === 0)")
+        self.assertIn("return false", refused)
+        self.assertNotIn("submit(", refused)
+        self.assertLess(asking.index("if (id === 0)"), asking.index("submit(pasteProcess"))
+        self.assertIn("pasteProcess.runId = id", asking)
+        self.assertIn('{ cmd: "paste", primary: primary === true, id: id }', asking)
+        # Nothing else starts that process.
+        self.assertEqual(self.service.count("submit(pasteProcess"), 1)
+        self.assertEqual(len(re.findall(r"pasteProcess\.running = true|pasteProcess\.exec\(", self.service)), 0)
+
+    def test_the_guard_is_given_back_only_when_the_helper_is_gone(self):
+        # Exactly two places give it back: the exit, and the news that the
+        # helper never started. Giving a paste up is neither.
+        self.assertEqual(self.service.count("pasteGuard.finished("), 1)
+        self.assertEqual(self.service.count("pasteGuard.gone("), 1)
+        landing = self.body(self.service, "id: pasteProcess")
+        self.assertIn("onExited:", landing)
+        self.assertIn("pasteGuard.finished(runId, answerId)", landing)
+        self.assertIn("onRunningChanged:", landing)
+        self.assertLess(landing.index("if (running) return"), landing.index("pasteGuard.gone(runId)"))
+        for giving_up in ("function abandonPaste(id)", "function cancelPaste()", "id: pasteTimeout", "id: pasteKill"):
+            block = self.body(self.service, giving_up)
+            for freeing in ("finished(", "gone(", "_run"):
+                self.assertNotIn(freeing, block, "%s frees the guard" % giving_up)
+        for old in ("pasteWatchdog", "settle(", "pasteGuard.cancel("):
+            self.assertNotIn(old, self.service)
+
+    def test_giving_up_stops_the_helper_and_kills_it_if_it_stays(self):
+        abandon = self.body(self.service, "function abandonPaste(id)")
+        self.assertIn("if (id === 0 || pasteGuard.currentId !== id) return", abandon)
+        self.assertIn("pasteGuard.abandon(id)", abandon)
+        self.assertIn("pasteProcess.running = false", abandon)
+        self.assertIn("pasteKill.restart()", abandon)
+        timeout = self.body(self.service, "id: pasteTimeout")
+        self.assertIn("root.abandonPaste(runId)", timeout)
+        self.assertLess(timeout.index("var waited = pasteGuard.wanted && pasteGuard.currentId === runId"),
+                        timeout.index("root.abandonPaste(runId)"))
+        self.assertIn('if (waited) root.flash("Could not paste")', timeout)
+        kill = self.body(self.service, "id: pasteKill")
+        self.assertIn("pasteGuard.currentId === runId && pasteProcess.running", kill)
+        self.assertIn("pasteProcess.signal(9)", kill)
+
+    def test_a_text_goes_only_to_the_request_whose_number_it_carries(self):
+        landing = self.body(self.service, "id: pasteProcess")
+        self.assertIn('var answerId = typeof r.id === "number" ? r.id : 0', landing)
+        self.assertIn("pasteGuard.finished(runId, answerId)", landing)
+        # No box, no text: the return for "no box" comes before any insert.
+        no_box = self.body(landing, "if (!target)")
+        self.assertIn("return", no_box)
+        self.assertNotIn("insertText", no_box)
+        self.assertLess(landing.index("pasteGuard.finished("), landing.index("if (!target)"))
+        self.assertLess(landing.index("if (!target)"), landing.index("insertText"))
         self.assertEqual(self.service.count("insertText("), 1)
+        guard = (ROOT / "PasteGuard.qml").read_text()
+        finished = self.body(guard, "function finished(id, answerId)")
+        self.assertIn("if (_run === null || _run.id !== id) return null", finished)
+        self.assertIn("answerId !== run.id", finished)
+        self.assertIn("if (!target || _run !== null) return 0", self.body(guard, "function ask(target)"))
+        # Giving up keeps it taken: abandon() never clears the request.
+        self.assertNotIn("_run = null", self.body(guard, "function abandon(id)"))
+
+    def test_a_paste_that_fails_says_so(self):
+        # Wanted, and the helper left without an answer to this request.
+        landing = self.body(self.service, "id: pasteProcess")
+        self.assertIn("var wanted = pasteGuard.wanted && pasteGuard.currentId === runId", landing)
+        self.assertLess(landing.index("var wanted ="), landing.index("pasteGuard.finished("))
+        self.assertIn('if (wanted && answerId !== runId) root.flash("Could not paste")', landing)
+        self.assertIn('if (pasteGuard.gone(runId)) root.flash("Could not paste")', landing)
+        # A paste refused while the one before it is still wanted says
+        # nothing; one refused while a helper nobody waits for has not gone
+        # says to try again.
+        refused = self.body(self.body(self.service, "function paste(target, primary)"), "if (id === 0)")
+        self.assertIn('if (target && pasteGuard.busy && !pasteGuard.wanted) flash("Try pasting again in a moment")', refused)
+        self.assertEqual(refused.count("flash("), 1)
 
     def test_a_conversation_opened_or_closed_cancels_a_paste(self):
         for function in ("function openConversation(thread)", "function closeConversation()"):
             self.assertIn("cancelPaste()", self.body(self.service, function), function)
-        cancel = self.body(self.service, "function cancelPaste()")
-        self.assertIn("pasteGuard.cancel()", cancel)
-        self.assertIn("pasteProcess.running = false", cancel)
+        self.assertIn("abandonPaste(pasteGuard.currentId)", self.body(self.service, "function cancelPaste()"))
 
     def test_each_box_says_what_it_is_for(self):
         self.assertIn('pasteContext: "reply " + root.boxSerial + " " + tether.openThread', self.body(self.panel, "id: replyField"))
@@ -705,30 +871,75 @@ class LateAnswers(unittest.TestCase):
         self.assertEqual(opened.count("retireBoxes()"), 2)
         self.assertEqual(self.panel.count("boxSerial += 1"), 1)
 
-    def test_a_contact_search_is_answered_with_its_number(self):
-        real = backend.simple
-        backend.simple = lambda payload, want: {"contacts": []}
-        try:
-            self.assertEqual(backend.handle({"cmd": "contacts", "query": "ma", "id": 7})["id"], 7)
-            for odd, echoed in ((None, 0), (-1, 0), ([7], 0), ({"a": 1}, 0), (2 ** 40, 2 ** 31 - 1)):
-                self.assertEqual(backend.handle({"cmd": "contacts", "query": "ma", "id": odd})["id"], echoed, repr(odd))
-            self.assertEqual(backend.handle({"cmd": "contacts", "query": "ma"})["id"], 0)
-        finally:
-            backend.simple = real
+    def test_every_answer_carries_the_number_of_its_request(self):
+        self.assertEqual(backend.numbered({"ok": True}, {"cmd": "paste", "id": 7}), {"ok": True, "id": 7})
+        self.assertEqual(backend.numbered({"ok": False, "message": "x"}, {"id": backend.MAX_ID})["id"], backend.MAX_ID)
+        # Only a plain positive number comes back; anything else is 0, which
+        # the widget never gives a request.
+        for odd in (None, 0, -1, True, "7", 7.0, [7], {"a": 1}, backend.MAX_ID + 1):
+            self.assertEqual(backend.numbered({"ok": True}, {"id": odd})["id"], 0, repr(odd))
+        self.assertEqual(backend.numbered({"ok": True}, {"cmd": "paste"}), {"ok": True})
+        self.assertEqual(backend.numbered({"ok": True}, None), {"ok": True})
+        self.assertEqual(backend.numbered("text", {"id": 3}), "text")
+        # The reply's own "id" cannot stand in for the request's.
+        self.assertEqual(backend.numbered({"ok": True, "id": 99}, {"id": 5})["id"], 5)
+
+    def test_the_helper_numbers_what_it_prints(self):
+        def said(request):
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "backend.py"), "request"],
+                               input=(json.dumps(request) + "\n").encode(), capture_output=True, timeout=20)
+            self.assertEqual(r.stderr, b"")
+            return json.loads(r.stdout)
+        self.assertEqual(said({"cmd": "nonsense", "id": 41}), {"ok": False, "message": "Unknown command", "id": 41})
+        self.assertEqual(said({"cmd": "dial", "number": "*100#", "id": 42})["id"], 42)     # a refusal, numbered too
+        self.assertEqual(said({"cmd": "nonsense", "id": "41"})["id"], 0)
+        self.assertNotIn("id", said({"cmd": "nonsense"}))
 
     def test_only_the_latest_search_is_shown_and_only_a_current_one_used(self):
         search = self.body(self.service, "function searchContacts(query)")
         self.assertIn("_contactSerial += 1", search)
-        self.assertIn("id: _contactSerial", search)
-        self.assertIn("if (r.ok !== true || r.id !== root._contactSerial) return", self.body(self.service, "Request {\n    id: contactProcess"))
+        landing = self.body(self.service, "id: contactProcess")
+        self.assertIn("r.ok === true && r.id === root._contactSerial", landing)
+        self.assertIn("id: _contactSerial", self.body(self.service, "function startContactSearch()"))
         self.assertIn("readonly property bool contactsFresh: dialQuery.trim() !== \"\" && tether.contactQuery === dialQuery.trim()", self.panel)
         self.assertIn("if (!contactsFresh) return", self.panel)
         self.assertIn("enabled: root.contactsFresh", self.panel)
         self.assertIn("(contactsFresh ? tether.contactResults : [])", self.panel)
 
+    def test_a_search_is_only_started_when_no_helper_of_it_exists(self):
+        # What is submitted goes to whichever helper starts next. So a search
+        # asked for while one runs stops that helper and waits, and is started
+        # from the two places that say the helper has gone.
+        self.assertEqual(self.service.count("submit(contactProcess"), 1)
+        self.assertIn("submit(contactProcess", self.body(self.service, "function startContactSearch()"))
+        self.assertEqual(self.service.count("startContactSearch()"), 4)        # defined once, called three times
+        search = self.body(self.service, "function searchContacts(query)")
+        running = self.body(search, "if (contactProcess.running)")
+        self.assertIn("_contactWaiting = true", running)
+        self.assertIn("contactProcess.running = false", running)
+        self.assertNotIn("startContactSearch", running)
+        self.assertIn(running + " else {\n      startContactSearch()\n    }", search)
+        landing = self.body(self.service, "id: contactProcess")
+        self.assertIn("if (root._contactWaiting) root.startContactSearch()", self.body(landing, "onExited:"))
+        self.assertIn("onRunningChanged: if (!running && root._contactWaiting) root.startContactSearch()", landing)
+
+    def test_a_paste_is_only_started_when_the_guard_was_free(self):
+        self.assertEqual(self.service.count("submit(pasteProcess"), 1)
+        asking = self.body(self.service, "function paste(target, primary)")
+        self.assertLess(asking.index("var id = pasteGuard.ask(target)"), asking.index("submit(pasteProcess"))
+        self.assertEqual(self.service.count("pasteProcess.running = false"), 1)
+        self.assertIn("pasteProcess.running = false", self.body(self.service, "function abandonPaste(id)"))
+
+    def test_which_helpers_are_ever_stopped(self):
+        # A paste that was given up, a search that was replaced, a call's
+        # notification and the copy. No other helper is stopped or signalled.
+        stopped = sorted(set(re.findall(r"(\w+)\.running = false", self.service)))
+        self.assertEqual(stopped, ["callNotifyProcess", "contactProcess", "copyProcess", "pasteProcess"])
+        self.assertEqual(re.findall(r"(\w+)\.signal\(", self.service), ["pasteProcess"])
+
     def test_a_notification_choice_names_its_call(self):
         self.assertIn("print(values[1], call_path, flush=True)", (ROOT / "backend.py").read_text())
-        reader = self.body(self.service, "Request {\n    id: callNotifyProcess")
+        reader = self.body(self.service, "id: callNotifyProcess")
         self.assertIn("parts[1] !== callNotifyProcess.callPath", reader)
         self.assertIn("!root.callAt(parts[1])", reader)
         self.assertNotIn("root.answer(callNotifyProcess.callPath)", reader)
@@ -737,7 +948,7 @@ class LateAnswers(unittest.TestCase):
         self.assertIn('runAction({ cmd: "reply", thread: openThread, body: text })', self.service)
 
     def test_an_answer_for_a_conversation_left_is_not_shown(self):
-        landing = self.body(self.service, "Request {\n    id: conversationProcess")
+        landing = self.body(self.service, "id: conversationProcess")
         self.assertIn("if (r.ok && r.thread === root.openThread) {", landing)
         self.assertEqual(landing.count("root.conversation = "), 1)
 

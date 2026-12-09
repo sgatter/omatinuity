@@ -579,17 +579,44 @@ def simple(payload, want):
         d.close()
 
 
+def tied_to_this_process():
+    """For Popen's preexec_fn: makes the child die when this process does,
+    however it ends. The widget stops a helper it no longer wants with a
+    signal, and kills it if that does not work; neither runs any cleanup here.
+    Without this the wl-paste started below would stay behind, waiting on the
+    clipboard's owner for as long as that owner likes. Best effort: None where
+    the kernel call is not to be had, and a call the kernel refuses is not
+    noticed; the child then ends only by the limits below, which hold as long
+    as this process runs."""
+    try:
+        import ctypes
+        prctl = ctypes.CDLL(None, use_errno=True).prctl
+    except (ImportError, OSError, AttributeError):
+        return None
+    parent = os.getpid()
+
+    def tie():
+        try:
+            prctl(1, int(signal.SIGKILL), 0, 0, 0)      # PR_SET_PDEATHSIG
+        except Exception:
+            return
+        if os.getppid() != parent:                      # it ended before the call was made
+            os._exit(1)
+    return tie
+
+
 def bounded_output(argv, limit, wait):
     """What `argv` prints, read with a size limit and a time limit, so whoever
     feeds it (for wl-paste, the clipboard's owner) can neither fill memory nor
     keep this waiting. Returns (bytes, state): "eof" when it finished inside
     both limits, "limit" when it had more than `limit` bytes, "timeout" after
     `wait` seconds, "error" when it could not be started. Unless it finished,
-    the process is killed."""
+    the process is killed; and if this process is stopped first, the kernel
+    kills it (tied_to_this_process)."""
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL)
-    except OSError:
+                             stderr=subprocess.DEVNULL, preexec_fn=tied_to_this_process())
+    except (OSError, subprocess.SubprocessError):
         return b"", "error"
     end = time.monotonic() + wait
     data, state = b"", "timeout"
@@ -1005,11 +1032,7 @@ def handle(req):
     if cmd == "reply":
         return reply(want_thread(req.get("thread")), req.get("body"))
     if cmd == "contacts":
-        # Handed back with the number the question came with, so the widget
-        # can tell this answer from the answer to an earlier search.
-        out = contacts(req.get("query"))
-        out["id"] = count(req.get("id"), 2 ** 31 - 1)
-        return out
+        return contacts(req.get("query"))
     if cmd == "history":
         return call_history()
     if cmd == "dial":
@@ -1036,6 +1059,23 @@ def handle(req):
     return {"ok": False, "message": "Unknown command"}
 
 
+MAX_ID = 2 ** 31 - 1
+
+
+def numbered(out, req):
+    """`out` with the number its request came with. The widget asks again
+    before the last answer is in, and stops helpers whose answer may already
+    be written, so it has to tell which request an answer belongs to. Only a
+    plain positive number is handed back; anything else becomes 0, which the
+    widget never uses."""
+    if not isinstance(req, dict) or "id" not in req or not isinstance(out, dict):
+        return out
+    value = req.get("id")
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= MAX_ID:
+        value = 0
+    return dict(out, id=value)
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     if len(argv) > 2 or cmd not in ("status", "watch", "request"):
@@ -1049,8 +1089,13 @@ def main(argv):
             # No traceback here either; the widget starts it again.
             pass
         return 0
+    req = None
     try:
-        out = status() if cmd == "status" else handle(read_request(sys.stdin.buffer))
+        if cmd == "status":
+            out = status()
+        else:
+            req = read_request(sys.stdin.buffer)
+            out = handle(req)
     except FileNotFoundError:
         out = {"ok": False, "message": "Tether daemon is not running"}
     except (OSError, TimeoutError, ValueError) as e:
@@ -1058,7 +1103,8 @@ def main(argv):
     except Exception:
         # No traceback: it could carry message text into the shell's log.
         out = {"ok": False, "message": "Tether action failed"}
-    print(json.dumps(out))
+    # Failures too: the widget must know which request failed.
+    print(json.dumps(numbered(out, req)))
     return 0
 
 
